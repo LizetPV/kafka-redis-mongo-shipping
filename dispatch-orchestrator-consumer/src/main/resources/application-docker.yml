@@ -1,0 +1,31 @@
+server:
+  port: 8086
+
+app:
+  kafka:
+    group-id: dispatch-g2
+  topic:
+    shipments: logistics.shipments.v1
+
+spring:
+  kafka:
+    bootstrap-servers: kafka:9092
+    properties:
+      schema.registry.url: http://schema-registry:8081
+      specific.avro.reader: true
+    consumer:
+      group-id: ${app.kafka.group-id}
+    listener:
+      ack-mode: MANUAL
+  data:
+    mongodb:
+      uri: mongodb://mongo:27017/shipmentsdb
+    redis:
+      host: redis
+      port: 6379
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info

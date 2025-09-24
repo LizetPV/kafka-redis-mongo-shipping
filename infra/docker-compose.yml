@@ -1,0 +1,159 @@
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.1
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      ZOOKEEPER_4LW_COMMANDS_WHITELIST: "ruok,stat,mntr"
+    ports: ["2181:2181"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "bash", "-lc", ": </dev/tcp/127.0.0.1/2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    depends_on:
+      zookeeper: { condition: service_healthy }
+    ports:
+      - "29092:29092"  # host → apps locales
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+
+      # listeners: interno (kafka:9092) + host (localhost:29092)
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "bash", "-lc", "kafka-topics --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.6.1
+    depends_on:
+      kafka: { condition: service_healthy }
+    ports: ["8081:8081"]
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka:9092
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "bash", "-lc", "wget -qO- http://localhost:8081/subjects >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ---------- Data Stores ----------
+  redis:
+    image: redis:7
+    ports: ["6379:6379"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "PING"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  mongo:
+    image: mongo:7
+    ports: ["27018:27017"]   # host:container (para que tu Compass use localhost:27018)
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "bash", "-lc", "mongosh --quiet --eval 'db.runCommand({ ping: 1 })' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  # ---------- UI ----------
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    depends_on:
+      kafka: { condition: service_healthy }
+      schema-registry: { condition: service_healthy }
+    ports: ["8082:8080"]
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_SCHEMAREGISTRY: http://schema-registry:8081
+    restart: unless-stopped
+
+  # ---------- APPS ----------
+  shipping-ops-producer:
+    build:
+      context: ../shipping-ops-producer
+      dockerfile: Dockerfile
+    image: verdugox/shipping-ops-producer:1.0
+    depends_on:
+      kafka: { condition: service_healthy }
+      schema-registry: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      # === Kafka + Avro (forzado por env) ===
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      SPRING_KAFKA_PRODUCER_KEY_SERIALIZER: org.apache.kafka.common.serialization.StringSerializer
+      SPRING_KAFKA_PRODUCER_VALUE_SERIALIZER: io.confluent.kafka.serializers.KafkaAvroSerializer
+      SPRING_KAFKA_PROPERTIES_SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      # === Redis (para snapshots) ===
+      SPRING_REDIS_HOST: redis
+      SPRING_REDIS_PORT: 6379
+    ports: ["8087:8087"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "bash", "-lc", "wget -qO- http://localhost:8087/actuator/health | grep -q UP || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+
+  dispatch-orchestrator-consumer:
+    build:
+      context: ../dispatch-orchestrator-consumer
+      dockerfile: Dockerfile
+    image: verdugox/dispatch-orchestrator-consumer:1.0
+    depends_on:
+      kafka: { condition: service_healthy }
+      schema-registry: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      mongo: { condition: service_healthy }
+
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      # === Kafka + Avro (forzado por env) ===
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      #SPRING_KAFKA_CONSUMER_GROUP_ID: dispatch-g1
+      SPRING_KAFKA_CONSUMER_KEY_DESERIALIZER: org.apache.kafka.common.serialization.StringDeserializer
+      SPRING_KAFKA_CONSUMER_VALUE_DESERIALIZER: io.confluent.kafka.serializers.KafkaAvroDeserializer
+      SPRING_KAFKA_PROPERTIES_SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      SPRING_KAFKA_PROPERTIES_SPECIFIC__AVRO__READER: "true"   # map de propiedades: specific.avro.reader=true
+      #SPRING_PROFILES_ACTIVE: docker
+      SPRING_KAFKA_CONSUMER_GROUP_ID: dispatch-g2
+      SPRING_KAFKA_CONSUMER_AUTO_OFFSET_RESET: latest
+      # === Redis (cache snapshot) ===
+      SPRING_REDIS_HOST: redis
+      SPRING_REDIS_PORT: 6379
+      # === Mongo ===
+      # === Mongo (unificado) ===
+      SPRING_DATA_MONGODB_URI: mongodb://mongo:27017/shipmentsdb
+    ports: ["8086:8086"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "bash", "-lc", "wget -qO- http://localhost:8086/actuator/health >/dev/null 2>&1 || wget -qO- http://localhost:8086/api/health >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+
+
+
